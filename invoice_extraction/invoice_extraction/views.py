@@ -70,6 +70,10 @@ class AnalyzeImageView(APIView):
         )
         print(f"[{request_id}] unauthorized_items: {unauthorized_items}")
 
+        # ── Parse cities ─────────────────────────────────────────────────────
+        cities = _parse_cities(request.data.get("cities", "[]"))
+        print(f"[{request_id}] cities loaded: {len(cities)}")
+
         # ── Validate file ────────────────────────────────────────────────────
         file = uploaded_files[0]
         job, validation_error = await validate_file(file, request_id)
@@ -82,7 +86,13 @@ class AnalyzeImageView(APIView):
         combined_prompt  = InvoicePrompts.get_combined_prompt(expense_types=expense_types)
         processing_start = time.time()
 
-        result = await process_job(job, combined_prompt, unauthorized_items, request_id)
+        result = await process_job(
+            job,
+            combined_prompt,
+            unauthorized_items,
+            request_id,
+            cities=cities,          # ← pass cities for normalization
+        )
 
         processing_elapsed = time.time() - processing_start
         results            = result if isinstance(result, list) else [result]
@@ -126,5 +136,25 @@ def _parse_unauthorized_items(raw: str) -> list[dict]:
         ):
             return parsed[0]
         return parsed
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+
+def _parse_cities(raw: str) -> list[dict]:
+    """
+    Parses the cities JSON string sent from Java.
+
+    Expected input:
+      '[{"city_id":1,"city_name":"Mumbai"},{"city_id":2,"city_name":"Calcata"}]'
+
+    Returns:
+      [{"city_id": 1, "city_name": "Mumbai"}, {"city_id": 2, "city_name": "Calcata"}]
+      or [] on any parse failure.
+    """
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return parsed
+        return []
     except (json.JSONDecodeError, TypeError):
         return []

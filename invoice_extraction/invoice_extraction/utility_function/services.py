@@ -1,13 +1,24 @@
 import asyncio
 import time
+import os
+from dotenv import load_dotenv
+from openai import AsyncOpenAI
 
 from invoice_extraction.utility_function.constants import (
     MAX_RETRIES, REQUEST_TIMEOUT_SEC, RETRY_BASE_DELAY, MAX_CONCURRENT_AI_CALLS
 )
 from invoice_extraction.process_invoice import AsyncImageProcessor
+from invoice_extraction.services.Ai_calls import normalize_city
 
-# Global semaphore — caps concurrent AI API calls
+
+load_dotenv()
+
+openai_api_key = os.getenv("OPENAI_SECRET_KEY")
+if not openai_api_key:
+    raise EnvironmentError("Missing OPENAI_SECRET_KEY in .env")
+
 _ai_semaphore = asyncio.Semaphore(MAX_CONCURRENT_AI_CALLS)
+client = AsyncOpenAI(api_key=openai_api_key)
 
 
 async def with_retry(coro_fn, file_name: str, request_id: str):
@@ -49,7 +60,13 @@ async def with_retry(coro_fn, file_name: str, request_id: str):
     }
 
 
-async def process_job(job, combined_prompt, unauthorized_items, request_id: str):
+async def process_job(
+    job,
+    combined_prompt,
+    unauthorized_items,
+    request_id: str,
+    cities: list[dict] | None = None,
+):
     """Run one job through the AI processor with semaphore and retry."""
     image_processor = AsyncImageProcessor()
 
@@ -86,5 +103,29 @@ async def process_job(job, combined_prompt, unauthorized_items, request_id: str)
                     await result_close
             except Exception:
                 pass
+
+    # ── City normalization ───────────────────────────────────────────────────
+    if (
+        isinstance(result, dict)
+        and cities
+        and result.get("city")
+        and not result.get("error")
+    ):
+        extracted_city = result["city"]
+        matched = await normalize_city(
+            client=client,                  # ← pass the module-level client
+            extracted_city=extracted_city,
+            cities=cities,
+            request_id=request_id,
+        )
+        result["city"]            = matched.get("city_name") or extracted_city
+        result["city_id"]         = matched.get("city_id")
+        # result["city_matched_as"] = matched.get("matched_name")
+        print(f"[{request_id}] City on bill: '{extracted_city}' → "
+              f"DB city: '{result['city']}' (id={result['city_id']})")
+    else:
+        if isinstance(result, dict):
+            result.setdefault("city_id", None)
+            # result.setdefault("city_matched_as", result.get("city"))
 
     return result

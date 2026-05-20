@@ -154,5 +154,86 @@ async def detect_unauthorized_items(
     return merged_results
 
 
+async def normalize_city(
+    client: AsyncOpenAI,
+    extracted_city: str,
+    cities: list[dict],
+    request_id: str,
+) -> dict:
+    """
+    Fuzzy-matches a city name extracted from an invoice against the DB city list.
+
+    Args:
+        client:         Shared AsyncOpenAI client (same one used by all other calls)
+        extracted_city: Raw city string from invoice extraction e.g. "Kolkata"
+        cities:         DB city list e.g. [{"city_id": 5, "city_name": "Calcata"}, ...]
+        request_id:     For correlated logging
+
+    Returns one of:
+        {"city_id": 5,    "city_name": "Calcata", "matched_name": "Kolkata"}  ← match found
+        {"city_id": None, "city_name": None,       "matched_name": "Kolkata"} ← no match
+    """
+    if not extracted_city or not cities:
+        return {"city_id": None, "city_name": None, "matched_name": extracted_city}
+
+    city_list_str = "\n".join(
+        f"  - city_id: {c['city_id']}, city_name: {c['city_name']}"
+        for c in cities
+    )
+
+    prompt = f"""You are a city name matcher.
+
+            I extracted this city from an invoice: "{extracted_city}"
+
+            Below is a list of cities from our database:
+            {city_list_str}
+
+            Your job:
+            - Find the city in the list that best matches the extracted city name.
+            - Account for spelling variations, alternate names, transliterations, and OCR mistakes.
+            Examples:
+                "Kolkata"   matches "Calcata", "Calcutta", "Calcuta"
+                "Mumbai"    matches "Bombay"
+                "Bengaluru" matches "Bangalore"
+                "Chennai"   matches "Madras"
+            - If a confident match exists, return ONLY this JSON:
+            {{"city_id": <id>, "city_name": "<exact db spelling>", "matched_name": "{extracted_city}"}}
+            - If NO reasonable match exists, return ONLY:
+            {{"city_id": null, "city_name": null, "matched_name": "{extracted_city}"}}
+
+            Return ONLY valid JSON. No explanation, no markdown, no extra text."""
+
+    try:
+        response = await client.chat.completions.create(
+            model="gpt-5.4-mini",
+            messages=[{"role": "user", "content": prompt}],
+            max_completion_tokens=200,
+            reasoning_effort="low",
+        )
+
+        raw = response.choices[0].message.content or ""
+
+        # Strip markdown fences if present
+        cleaned = raw.strip()
+        if cleaned.startswith("```"):
+            cleaned = cleaned.split("```")[1]
+            if cleaned.startswith("json"):
+                cleaned = cleaned[4:]
+            cleaned = cleaned.strip()
+
+        result = json.loads(cleaned)
+        print(f"[{request_id}] City normalized: '{extracted_city}' → {result}")
+        return result
+
+    except json.JSONDecodeError as je:
+        print(f"[{request_id}] City normalization JSON parse failed: {je}")
+        return {"city_id": None, "city_name": None, "matched_name": extracted_city}
+    except Exception as e:
+        print(f"[{request_id}] City normalization failed for '{extracted_city}': {e}")
+        return {"city_id": None, "city_name": None, "matched_name": extracted_city}
+
+
+# ── Private helpers ──────────────────────────────────────────────────────────
+
 def _key_for_item(item_name: str) -> str:
     return item_name.lower().replace(" ", "_")
